@@ -11,7 +11,7 @@ const check = (name, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${nam
 const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
 
 async function fresh(browser, initial, scheme = 'dark', opts = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: scheme, acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: scheme, acceptDownloads: true, ...(opts.timezoneId ? { timezoneId: opts.timezoneId } : {}) });
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -352,6 +352,35 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     const c = await fresh(browser, withTimes([5, 40, 70, 300, 400, 500], { start: t(10), last: t(1), seenStart: false }));
     eq('opened mid-game: meetings before the first check still count', await c.q('.list .row').count(), 3);
     await c.ctx.close();
+    // Xbox said "playing" for days without a break: the old stretch is not trusted, and the card never shows a days-old start as tonight
+    const e = await fresh(browser, withTimes([60 * 20, 60 * 30, 60 * 40, 60 * 50, 60 * 60, 60 * 70], { start: t(68 * 60), last: t(1), seenStart: false }));
+    const re = await e.q('.recap').textContent().catch(() => '');
+    check('a sitting held open for days does not count as this session', !/68 h/.test(re) && !/6 players/.test(re), re);
+    await e.ctx.close();
+    // a sitting with nobody new met for over 4 hours is over, even if Xbox still says playing
+    // (a name typed into the lookup box a minute ago is not a meeting and does not keep it open)
+    const gst = withTimes([60 * 5, 60 * 6, 60 * 7, 600, 700, 800], { start: t(60 * 8), last: t(1), seenStart: true });
+    six.slice(0, 3).forEach((gt) => { gst.meets[gt] = [gst.seen[gt]]; });
+    gst.seen['Typed Name'] = t(1); gst.meets['Typed Name'] = [];
+    const g = await fresh(browser, gst);
+    check('4 hours with nobody new met ends the sitting', !/Playing since/.test(await g.q('.recap').textContent().catch(() => '')), await g.q('.recap').textContent().catch(() => ''));
+    await g.ctx.close();
+    const g2st = withTimes([60, 60 * 5, 60 * 6, 600, 700, 800], { start: t(60 * 7), last: t(1), seenStart: true });
+    six.slice(0, 3).forEach((gt) => { g2st.meets[gt] = [g2st.seen[gt]]; });
+    const g2 = await fresh(browser, g2st);
+    check('someone met an hour ago keeps a long sitting open', /Playing since/.test(await g2.q('.recap').textContent()), await g2.q('.recap').textContent());
+    await g2.ctx.close();
+    // a start on another day says which day: run in a time zone where it is about 3 in the morning, with a sitting 6 hours old
+    let tzOff = (3 - new Date().getUTCHours() + 24) % 24; if (tzOff > 14) tzOff -= 24;
+    const tz = tzOff === 0 ? "Etc/GMT" : `Etc/GMT${tzOff > 0 ? "-" : "+"}${Math.abs(tzOff)}`;
+    const kst = withTimes([350, 2, 600, 700, 800, 900], { start: t(360), last: t(1), seenStart: true });
+    six.slice(0, 2).forEach((gt) => { kst.meets[gt] = [kst.seen[gt]]; });
+    const k = await fresh(browser, kst, 'dark', { timezoneId: tz });
+    check('a sitting that began yesterday says so', /Playing since yesterday \d\d:\d\d/.test(await k.q('.recap').textContent()), await k.q('.recap').textContent());
+    await k.ctx.close();
+    const k2 = await fresh(browser, withTimes([5, 15, 600, 700, 800, 900], { start: t(20), last: t(1), seenStart: true }), 'dark', { timezoneId: tz });
+    check('a sitting that began today shows just the time', /Playing since \d\d:\d\d,/.test(await k2.q('.recap').textContent()), await k2.q('.recap').textContent());
+    await k2.ctx.close();
     // the board watches you go from not playing to playing
     const init = `window.__skew = 0; const now = Date.now.bind(Date); Date.now = () => now() + window.__skew;
       window.__xbl = { is_playing: false, presence_text: 'Last seen 5m ago: Xbox App' };
@@ -391,6 +420,17 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     check('and the card shows the new sitting straight away', /No one met yet/.test(await d.q('.recap').textContent()) && /Playing since/.test(await d.q('.recap').textContent()), await d.q('.recap').textContent());
     eq('no page errors with Xbox sessions', d.errors, []);
     await d.ctx.close();
+    // a sitting that reached 12 hours while you still play: one stray off reading earlier does not wipe the board
+    const capst = withTimes([3, 6, 9, 300, 400, 500], { start: t(12 * 60 + 2), last: t(2), seenStart: true, offs: 0, offAt: t(10) });
+    six.slice(0, 3).forEach((gt) => { capst.meets[gt] = [capst.seen[gt]]; });
+    const cap = await fresh(browser, capst, 'dark', { initScript: init.replace("{ is_playing: false, presence_text: 'Last seen 5m ago: Xbox App' }", "{ is_playing: true, presence_text: 'Sea of Thieves' }") });
+    await cap.page.waitForTimeout(3000);
+    await cap.page.evaluate(() => { window.__skew += 6 * 60e3; document.dispatchEvent(new Event('visibilitychange')); });
+    await cap.page.waitForTimeout(800);
+    check('the 12 hour limit starts a new sitting', await cap.page.evaluate((s0) => __store.play.start !== s0 && __store.play.seenStart === false, capst.play.start), JSON.stringify(await cap.page.evaluate(() => __store.play)));
+    eq('and a stray off reading before it does not empty Recent mid-game', await cap.q('.list .row').count(), 3);
+    eq('no page errors at the 12 hour limit', cap.errors, []);
+    await cap.ctx.close();
   }
 
   // ----- sotrep.com wants a captcha while you react -----
