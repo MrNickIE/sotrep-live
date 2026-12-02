@@ -158,10 +158,11 @@
     const offSince = Date.parse(p.offSince) || 0, offAt = Date.parse(p.offAt) || 0;
     return { start, last, seenStart, from: seenStart ? (from > 0 && from <= start ? from : start - XBOX_LAG_MS) : null, offs: p.offs | 0, offSince, offAt };
   }
-  // the latest time the game put anyone on Recently Met (the very first poll does not count)
+  // the latest time the game put anyone on Recently Met, from the meeting log (names typed by hand and names that
+  // arrived while the board was closed are not meetings)
   function lastMeetAt() {
     let m = 0;
-    for (const iso of Object.values(state.seen)) if (iso !== state.baselineAt) { const t = Date.parse(iso); if (t > m) m = t; }
+    for (const a of Object.values(state.meets)) { const t = Array.isArray(a) && a.length ? Date.parse(a[a.length - 1]) : 0; if (t > m) m = t; }
     return m;
   }
   const spanPlaying = (sp) => {
@@ -673,7 +674,8 @@
       if (spanPlaying(sp)) { state.play.last = iso; state.play.offs = 0; state.play.offSince = null; save(['play']); return; }
       // a new sitting. The board saw it begin if a reading said you were not playing shortly before.
       const offAt = Math.max(meNotPlayingAt, sp ? sp.offAt : 0);
-      const seen = offAt > 0 && now - offAt <= PLAY_END_MS;
+      // only an off reading after the old sitting's last playing one counts (a sitting can also end at its length limits)
+      const seen = offAt > 0 && now - offAt <= PLAY_END_MS && (!sp || offAt > sp.last);
       const from = seen ? Math.max(offAt - XBOX_LAG_MS, sp ? sp.last : 0) : 0;
       state.play = { start: iso, last: iso, seenStart: seen, from: seen ? new Date(Math.min(from, now)).toISOString() : null, offs: 0 };
       meNotPlayingAt = 0;
