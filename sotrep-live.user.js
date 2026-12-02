@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOTREP Live - players I meet
 // @namespace    https://www.sotrep.com/
-// @version      2.1.1
+// @version      2.1.2
 // @description  Watches the Sea of Thieves "Recently Met" list and shows each newly met player with their SOTREP reputation, live, while you play.
 // @homepageURL  https://github.com/MrNickIE/sotrep-live
 // @updateURL    https://raw.githubusercontent.com/MrNickIE/sotrep-live/main/sotrep-live.meta.js
@@ -141,9 +141,14 @@
   // previous sitting's last playing reading, which keeps two sittings in one evening apart. When the page opened
   // mid-game, it reaches back to the first meeting as well.
   // Fallback, when Xbox shares nothing: a run of meetings with no gap over SESSION_GAP_MS (90 minutes).
+  // Xbox can keep saying "playing" for days (the game left running, or a status that flips back and forth), so a
+  // sitting also ends after SITTING_MAX_MS, or after SITTING_QUIET_MS with nobody new met. The next playing reading
+  // then starts a fresh one.
   const PLAY_END_MS = 35 * 60e3;   // two hidden-tab checks (15 min apart) plus slack
   const PLAY_OFF_MS = 15 * 60e3;   // "not playing" readings must cover this long to end a sitting
   const XBOX_LAG_MS = 10 * 60e3;   // Xbox is often this late to notice you have started playing
+  const SITTING_MAX_MS = 12 * 3600e3;    // no sitting runs longer than this
+  const SITTING_QUIET_MS = 4 * 3600e3;   // nobody new met for this long ends a sitting
   function playSpan() {
     const p = state.play;
     if (!p || typeof p !== 'object') return null;
@@ -153,7 +158,20 @@
     const offSince = Date.parse(p.offSince) || 0, offAt = Date.parse(p.offAt) || 0;
     return { start, last, seenStart, from: seenStart ? (from > 0 && from <= start ? from : start - XBOX_LAG_MS) : null, offs: p.offs | 0, offSince, offAt };
   }
-  const spanPlaying = (sp) => !!sp && Date.now() - sp.last < PLAY_END_MS && !(sp.offs >= 2 && sp.offAt - sp.offSince >= PLAY_OFF_MS);
+  // the latest time the game put anyone on Recently Met (the very first poll does not count)
+  function lastMeetAt() {
+    let m = 0;
+    for (const iso of Object.values(state.seen)) if (iso !== state.baselineAt) { const t = Date.parse(iso); if (t > m) m = t; }
+    return m;
+  }
+  const spanPlaying = (sp) => {
+    if (!sp) return false;
+    const now = Date.now();
+    if (now - sp.last >= PLAY_END_MS) return false;
+    if (sp.offs >= 2 && sp.offAt - sp.offSince >= PLAY_OFF_MS) return false;
+    if (now - sp.start >= SITTING_MAX_MS) return false;
+    return now - Math.max(sp.start, lastMeetAt()) < SITTING_QUIET_MS;
+  };
   // hits: [[time, gamertag]] newest first. untilNow: the session has to reach the present (a page load), not just
   // the latest meeting. Returns { start, end, members, playing, xbox } or null.
   function sessionOf(hits, untilNow) {
@@ -168,14 +186,18 @@
     if (sp) {
       const playing = spanPlaying(sp);
       const lower = sp.seenStart ? sp.from : sp.start - XBOX_LAG_MS;
-      const covers = playing || (!untilNow && !!hits.length && end > lower && end <= sp.last + PLAY_END_MS);
+      // a stretch stored before sittings had a length limit is not trusted unless it is still going
+      const tooLong = !playing && sp.last - sp.start > SITTING_MAX_MS;
+      const covers = playing || (!tooLong && !untilNow && !!hits.length && end > lower && end <= sp.last + PLAY_END_MS);
       if (covers) {
-        if (sp.seenStart) members.clear();
+        // opened mid-game reaches back to earlier meetings, but only a run that leads up to this sitting
+        const reach = !sp.seenStart && hits.length && end > lower - SESSION_GAP_MS;
+        if (!reach) members.clear();
         for (const [t, gt] of hits) if (t > lower) members.add(gt);
         // the start: only meetings inside this sitting count (a player met again also has older meetings in hits)
         let first = sp.start;
         for (const [t, gt] of hits) if (members.has(gt) && t > lower && t < first) first = t;
-        if (!sp.seenStart && start && start < first) first = start;
+        if (reach && start && start < first) first = start;
         return { start: first, end: playing ? now : Math.max(end, sp.last), members, playing, xbox: true };
       }
     }
@@ -964,6 +986,10 @@
   // ---------- what's new ----------
   // One short list per release, shown once after an update. A fresh install sees nothing: it has nothing to compare to.
   const WHATS_NEW = {
+    '2.1.2': [
+      'The session card no longer gets stuck on an old session when Xbox keeps saying you are playing. A session now ends after 12 hours, or after 4 hours without meeting anyone new.',
+      'If a session started on another day, the card says which day ("Playing since Mon 00:07"), not just the time.',
+    ],
     '2.1.1': [
       'Opening the board after a break no longer looks up everyone you met while it was closed (on another PC, or with the tab shut). Those players go into their own group at the bottom of History, each with a Look up button, and Recent starts clean.',
       'Clear board now sticks after a page refresh.',
@@ -1328,6 +1354,15 @@
     const [best, n] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
     return n > 20 ? best : null;   // only a big cluster counts as the baseline
   }
+  // a time on the session card: just the clock today, with the day in front otherwise, so an old start never looks like tonight's
+  function whenLabel(t) {
+    const d = new Date(t), hm = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const day = dayLabel(d);
+    if (day === 'Today') return hm;
+    if (day === 'Yesterday') return `yesterday ${hm}`;
+    const ago = (Date.now() - t) / 864e5;
+    return ago < 6 ? `${d.toLocaleDateString('en-GB', { weekday: 'short' })} ${hm}` : `${day} ${hm}`;
+  }
   function dayLabel(d) {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const that = new Date(d); that.setHours(0, 0, 0, 0);
@@ -1375,10 +1410,9 @@
     const ses = sessionOf(hits, false);
     if (!ses) return null;
     if (!ses.members.size) {
-      const hm0 = (t) => new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
       return h('section', { class: 'recap', 'aria-label': 'This session' },
         h('div', { class: 'recap-a' }, h('span', { class: 'lbl' }, 'This session'), h('span', { class: 'big' }, 'No one met yet'),
-          h('span', { class: 'sub', title: 'Start comes from your Xbox status' }, `Playing since ${hm0(ses.start)}`)));
+          h('span', { class: 'sub', title: 'Start comes from your Xbox status' }, `Playing since ${whenLabel(ses.start)}`)));
     }
     const { start, end, members } = ses;
     const n = { red: 0, orange: 0, yellow: 0, clean: 0, unchecked: 0 };
@@ -1419,7 +1453,7 @@
         h('span', { class: 'lbl' }, live ? 'This session' : `Last session, ${dayLabel(new Date(end)).toLowerCase()}`),
         h('span', { class: 'big' }, `${members.size} player${members.size > 1 ? 's' : ''}`),
         h('span', { class: 'sub', title: ses.xbox ? 'Start and end come from your Xbox status' : 'Worked out from when you met players: a gap of over 90 minutes starts a new session' },
-          ses.playing ? `Playing since ${hm(start)}, ${len}` : `${hm(start)} to ${hm(end)}, ${len}`)),
+          ses.playing ? `Playing since ${whenLabel(start)}, ${len}` : `${hm(start)} to ${hm(end)}, ${len}`)),
       h('div', { class: 'recap-b' },
         h('div', { class: 'riskbar', role: 'img', 'aria-label': parts.map(([k]) => `${n[k]} ${k === 'unchecked' ? 'not checked' : k}`).join(', ') },
           parts.map(([k, colour]) => h('span', { style: `flex:${n[k]};background:var(${colour})` }))),

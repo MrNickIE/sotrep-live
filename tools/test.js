@@ -11,7 +11,7 @@ const check = (name, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${nam
 const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
 
 async function fresh(browser, initial, scheme = 'dark', opts = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: scheme, acceptDownloads: true });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: scheme, acceptDownloads: true, ...(opts.timezoneId ? { timezoneId: opts.timezoneId } : {}) });
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -352,6 +352,24 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     const c = await fresh(browser, withTimes([5, 40, 70, 300, 400, 500], { start: t(10), last: t(1), seenStart: false }));
     eq('opened mid-game: meetings before the first check still count', await c.q('.list .row').count(), 3);
     await c.ctx.close();
+    // Xbox said "playing" for days without a break: the old stretch is not trusted, and the card never shows a days-old start as tonight
+    const e = await fresh(browser, withTimes([60 * 20, 60 * 30, 60 * 40, 60 * 50, 60 * 60, 60 * 70], { start: t(68 * 60), last: t(1), seenStart: false }));
+    const re = await e.q('.recap').textContent().catch(() => '');
+    check('a sitting held open for days does not count as this session', !/68 h/.test(re) && !/6 players/.test(re), re);
+    await e.ctx.close();
+    // a sitting with nobody new met for over 4 hours is over, even if Xbox still says playing
+    const g = await fresh(browser, withTimes([60 * 5, 60 * 6, 60 * 7, 600, 700, 800], { start: t(60 * 8), last: t(1), seenStart: true }));
+    check('4 hours with nobody new met ends the sitting', !/Playing since/.test(await g.q('.recap').textContent().catch(() => '')), await g.q('.recap').textContent().catch(() => ''));
+    await g.ctx.close();
+    // a start on another day says which day: run in a time zone where it is about 3 in the morning, with a sitting 6 hours old
+    let tzOff = (3 - new Date().getUTCHours() + 24) % 24; if (tzOff > 14) tzOff -= 24;
+    const tz = tzOff === 0 ? "Etc/GMT" : `Etc/GMT${tzOff > 0 ? "-" : "+"}${Math.abs(tzOff)}`;
+    const k = await fresh(browser, withTimes([350, 2, 600, 700, 800, 900], { start: t(360), last: t(1), seenStart: true }), 'dark', { timezoneId: tz });
+    check('a sitting that began yesterday says so', /Playing since yesterday \d\d:\d\d/.test(await k.q('.recap').textContent()), await k.q('.recap').textContent());
+    await k.ctx.close();
+    const k2 = await fresh(browser, withTimes([5, 15, 600, 700, 800, 900], { start: t(20), last: t(1), seenStart: true }), 'dark', { timezoneId: tz });
+    check('a sitting that began today shows just the time', /Playing since \d\d:\d\d,/.test(await k2.q('.recap').textContent()), await k2.q('.recap').textContent());
+    await k2.ctx.close();
     // the board watches you go from not playing to playing
     const init = `window.__skew = 0; const now = Date.now.bind(Date); Date.now = () => now() + window.__skew;
       window.__xbl = { is_playing: false, presence_text: 'Last seen 5m ago: Xbox App' };
