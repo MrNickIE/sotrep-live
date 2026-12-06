@@ -1819,18 +1819,28 @@
 
   // ---------- data: Recently Met ----------
   async function fetchRecent() {
-    // A hung request would stop the self-scheduling poll loop for good, so give it a hard limit. On a busy night
-    // Rare's server can take 30 s to answer, so the limit is generous: giving up early would only mean asking again.
+    // A hung request would stop the self-scheduling poll loop for good, so give it a hard limit, covering the whole
+    // reply (body included). On a busy night Rare's server can take 30 s to answer, so the limit is generous: giving
+    // up early would only mean asking again.
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), RECENT_TIMEOUT_MS);
+    const noAnswer = (e) => Object.assign(new Error(e && e.name === 'AbortError' ? 'seaofthieves.com did not answer within a minute, retrying in a minute' : 'could not reach seaofthieves.com, retrying in a minute'), { backoff: 60 });
     let r;
     try {
       r = await fetch(RECENT_URL, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
     } catch (e) {
-      throw Object.assign(new Error(e && e.name === 'AbortError' ? 'seaofthieves.com did not answer within a minute, retrying in a minute' : 'could not reach seaofthieves.com, retrying in a minute'), { backoff: 60 });
-    } finally {
       clearTimeout(t);
+      throw noAnswer(e);
     }
+    try { return await readRecent(r); }
+    catch (e) {
+      // our own time limit, or the connection dropping mid-reply: both are "no answer" and get the back-off
+      if (ctrl.signal.aborted) throw noAnswer({ name: 'AbortError' });
+      throw e && (e.name === 'AbortError' || e instanceof TypeError) ? noAnswer(e) : e;
+    }
+    finally { clearTimeout(t); }
+  }
+  async function readRecent(r) {
     if (r.status === 401 || r.status === 403) throw Object.assign(new Error('Not signed in to seaofthieves.com'), { signedOut: true });
     if (r.status === 429) throw Object.assign(new Error('seaofthieves.com asked us to slow down, waiting 5 minutes'), { backoff: 300 });
     if (r.status >= 500) throw Object.assign(new Error(`seaofthieves.com error ${r.status}, waiting 2 minutes`), { backoff: 120 });
@@ -1890,7 +1900,7 @@
     if (document.hidden || (!session.signedOut && !session.sotrepSignedOut && !fixing())) return;
     if (Date.now() - lastSigninRetry < SIGNIN_RETRY_GAP_MS) return;
     lastSigninRetry = Date.now();
-    if (session.signedOut) { clearTimeout(pollTimer); poll(); }
+    if (session.signedOut) pollUnlessWaiting();
     if (session.sotrepSignedOut) probeSotrep();
     if (fixing()) { session.pauseUntil = 0; session.pauseFix = false; setStatus(statusLine()); }   // pump's wait loop then makes one lookup; a repeat refusal pauses again
   }
@@ -1903,6 +1913,13 @@
   setInterval(() => {
     if (!session.signedOut && !pollInFlight && nextPollAt && Date.now() - nextPollAt > 60000) schedulePoll(0);
   }, 60000);
+
+  // Read now, unless a back-off is running: the timer already set for its end does the read then.
+  function pollUnlessWaiting() {
+    if (Date.now() < backoffUntil) return;
+    clearTimeout(pollTimer);
+    poll();
+  }
 
   async function poll() {
     if (pollInFlight) return;
@@ -2148,7 +2165,7 @@
   function resetAll() {
     state.seen = {}; state.cache = {}; state.baselined = false; state.baselineAt = null; state.inList = null; state.missing = {}; state.meets = {}; state.lives = {}; state.play = null; state.awayStamps = []; state.clearedAt = null; state.lastPollAt = null; save();
     session.order = []; session.queue = [];
-    poll();
+    pollUnlessWaiting();
   }
 
   // ---------- go ----------

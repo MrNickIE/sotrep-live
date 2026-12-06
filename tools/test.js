@@ -560,6 +560,38 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     await ctx.close();
   }
 
+  // ----- signed out: coming back to the tab does not skip a back-off either -----
+  {
+    let calls = 0;
+    const { ctx, page } = await fresh(browser, demo.store(), 'dark', { recent: () => (++calls === 1 ? { status: 401, body: '{}' } : { status: 429, body: '{}' }) });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForTimeout(800);
+    eq('signed out, coming back retries once and is told to slow down', calls, 2);
+    await page.waitForTimeout(16000);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForTimeout(800);
+    eq('coming back again during the slow-down makes no request', calls, 2);
+    await ctx.close();
+  }
+
+  // ----- a reply that stalls half way still ends in a back-off -----
+  {
+    const init = `
+      const realFetch = window.fetch.bind(window);
+      window.fetch = (url, opts) => {
+        if (!String(url).includes('get-recent-friends')) return realFetch(url, opts);
+        const body = new ReadableStream({ start(c) {
+          c.enqueue(new TextEncoder().encode('['));
+          opts.signal.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+        } });
+        return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
+      };`;
+    const { ctx, page, q } = await fresh(browser, demo.store(), 'dark', { initScript: init });
+    await page.waitForTimeout(60000);
+    check('a stalled reply ends in "did not answer"', /did not answer/.test(await q('.status').textContent()), await q('.status').textContent());
+    await ctx.close();
+  }
+
   // ----- poll timing has a little random spread, never shorter -----
   {
     let calls = 0;
