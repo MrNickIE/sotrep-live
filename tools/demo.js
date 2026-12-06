@@ -56,6 +56,7 @@ const list = [
 const gmStubs = (initial = store()) => `
   window.__store = ${JSON.stringify(initial)};
   window.__calls = [];
+  window.__rand = 0; Math.random = () => window.__rand;   // no random spread on poll timing unless a test asks for it
   window.GM_getValue = (k, d) => (k in __store ? JSON.parse(JSON.stringify(__store[k])) : d);
   window.GM_setValue = (k, v) => { __store[k] = JSON.parse(JSON.stringify(v)); };
   window.GM_notification = () => {};
@@ -74,10 +75,10 @@ const gmStubs = (initial = store()) => `
 
 // Opens the friends page with the script loaded. Returns a locator helper for things inside the shadow root.
 async function open(page, initial, opts = {}) {
-  await page.route('**/*', (route) => {
+  await page.route('**/*', async (route) => {
     const url = route.request().url();
     if (url.includes('/api/users/get-recent-friends')) {
-      if (opts.recent) { const r = opts.recent(); if (r) return route.fulfill({ contentType: 'application/json', ...r }); }
+      if (opts.recent) { const r = await opts.recent(); if (r) return route.fulfill({ contentType: 'application/json', ...r }); }
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify(list) });
     }
     if (url.startsWith('https://www.seaofthieves.com/friends')) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><script>var cfg={"r-gtg":"Me"}</script></head><body></body></html>' });

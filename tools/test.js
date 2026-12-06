@@ -540,6 +540,41 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     await ctx.close();
   }
 
+  // ----- a slow seaofthieves.com is waited for, not given up on -----
+  {
+    const { ctx, page, q } = await fresh(browser, demo.store(), 'dark', { recent: () => new Promise(res => setTimeout(() => res(null), 25000)) });
+    await page.waitForTimeout(25000);
+    check('a 25 s answer is still used', /in Recently Met/.test(await q('.status').textContent()), await q('.status').textContent());
+    await ctx.close();
+  }
+
+  // ----- coming back to the tab does not skip a back-off -----
+  {
+    let calls = 0;
+    const { ctx, page } = await fresh(browser, demo.store(), 'dark', { recent: () => (++calls === 2 ? { status: 503, body: '{}' } : null) });
+    await page.waitForTimeout(21000);
+    eq('second read failed', calls, 2);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForTimeout(1500);
+    eq('returning to the tab during a back-off makes no request', calls, 2);
+    await ctx.close();
+  }
+
+  // ----- poll timing has a little random spread, never shorter -----
+  {
+    let calls = 0;
+    const { ctx, page } = await fresh(browser, demo.store(), 'dark', { recent: () => { calls++; return null; } });
+    await page.evaluate(() => { window.__rand = 0.99; });
+    // the first read was scheduled before the spread was raised, so count from the second
+    await page.waitForTimeout(20000);
+    const base = calls;
+    await page.waitForTimeout(22000);
+    eq('no read before the spread is up', calls, base);
+    await page.waitForTimeout(4000);
+    eq('read once the spread is up', calls, base + 1);
+    await ctx.close();
+  }
+
   // ----- Clear board survives a refresh -----
   {
     const a = await fresh(browser);
