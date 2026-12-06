@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOTREP Live - players I meet
 // @namespace    https://www.sotrep.com/
-// @version      2.1.2
+// @version      2.1.3
 // @description  Watches the Sea of Thieves "Recently Met" list and shows each newly met player with their SOTREP reputation, live, while you play.
 // @homepageURL  https://github.com/MrNickIE/sotrep-live
 // @updateURL    https://raw.githubusercontent.com/MrNickIE/sotrep-live/main/sotrep-live.meta.js
@@ -50,6 +50,7 @@
   const LOOKUP_GAP_MS = 3000;     // pause between SOTREP lookups so we never hammer the site (their rate limiter bites below this)
   const SESSION_GAP_MS = 90 * 60e3;   // a run of meetings with no gap over this is one session; a refresh keeps the whole session on the board
   const RECENT_MAX = 100;             // most players restored to the board after a refresh
+  const RECENT_TIMEOUT_MS = 60e3;     // how long to wait for Rare to answer one read of Recently Met
   const SIGNIN_FALLBACK_MS = 5 * 60e3; // signed out of seaofthieves.com: slowest safety-net retry for a tab that never loses focus
   const SOTREP = 'https://www.sotrep.com';
   const RECENT_URL = '/api/users/get-recent-friends';
@@ -988,6 +989,10 @@
   // ---------- what's new ----------
   // One short list per release, shown once after an update. A fresh install sees nothing: it has nothing to compare to.
   const WHATS_NEW = {
+    '2.1.3': [
+      'Copes better when seaofthieves.com is slow: it waits up to a minute for an answer instead of 20 seconds, so a slow night no longer leaves the board stuck on "did not answer".',
+      'Gentler on seaofthieves.com: switching back to the tab no longer skips a wait the site asked for, and reads are spread out a little instead of landing on an exact beat.',
+    ],
     '2.1.2': [
       'The session card no longer gets stuck on an old session when Xbox keeps saying you are playing. A session now ends after 12 hours, or after 4 hours without meeting anyone new.',
       'If a session started on another day, the card says which day ("Playing since Mon 00:07"), not just the time.',
@@ -1814,17 +1819,28 @@
 
   // ---------- data: Recently Met ----------
   async function fetchRecent() {
-    // A hung request would stop the self-scheduling poll loop for good, so give it a hard 20 s limit.
+    // A hung request would stop the self-scheduling poll loop for good, so give it a hard limit, covering the whole
+    // reply (body included). On a busy night Rare's server can take 30 s to answer, so the limit is generous: giving
+    // up early would only mean asking again.
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 20000);
+    const t = setTimeout(() => ctrl.abort(), RECENT_TIMEOUT_MS);
+    const noAnswer = (e) => Object.assign(new Error(e && e.name === 'AbortError' ? 'seaofthieves.com did not answer within a minute, retrying in a minute' : 'could not reach seaofthieves.com, retrying in a minute'), { backoff: 60 });
     let r;
     try {
       r = await fetch(RECENT_URL, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
     } catch (e) {
-      throw Object.assign(new Error(e && e.name === 'AbortError' ? 'seaofthieves.com did not answer, retrying in a minute' : 'could not reach seaofthieves.com, retrying in a minute'), { backoff: 60 });
-    } finally {
       clearTimeout(t);
+      throw noAnswer(e);
     }
+    try { return await readRecent(r); }
+    catch (e) {
+      // our own time limit, or the connection dropping mid-reply: both are "no answer" and get the back-off
+      if (ctrl.signal.aborted) throw noAnswer({ name: 'AbortError' });
+      throw e && (e.name === 'AbortError' || e instanceof TypeError) ? noAnswer(e) : e;
+    }
+    finally { clearTimeout(t); }
+  }
+  async function readRecent(r) {
     if (r.status === 401 || r.status === 403) throw Object.assign(new Error('Not signed in to seaofthieves.com'), { signedOut: true });
     if (r.status === 429) throw Object.assign(new Error('seaofthieves.com asked us to slow down, waiting 5 minutes'), { backoff: 300 });
     if (r.status >= 500) throw Object.assign(new Error(`seaofthieves.com error ${r.status}, waiting 2 minutes`), { backoff: 120 });
@@ -1841,7 +1857,9 @@
   const POLL_SLOW_MS = 60 * 1000;             // nothing new for 10 minutes
   const POLL_IDLE_MS = 180 * 1000;            // nothing new for 30 minutes and the tab is hidden
   let lastChangeAt = Date.now();
-  let pollTimer = null;
+  let pollTimer = null, nextPollAt = 0, backoffUntil = 0;
+  // A few random seconds on every wait (up to a quarter more, never less), so reads do not land on an exact beat.
+  const jitter = (ms) => Math.round(ms * (1 + Math.random() * 0.25));
   function nextPollDelay() {
     const quiet = Date.now() - lastChangeAt;
     if (quiet > 30 * 60e3 && document.hidden) return POLL_IDLE_MS;
@@ -1850,10 +1868,15 @@
   }
   function schedulePoll(delayMs) {
     clearTimeout(pollTimer);
+    nextPollAt = Date.now() + delayMs;
     pollTimer = setTimeout(poll, delayMs);
   }
-  // coming back to the tab after a quiet spell: poll straight away rather than waiting out a long idle timer
-  document.addEventListener('visibilitychange', () => { if (!session.signedOut && !document.hidden && session.lastPoll && Date.now() - session.lastPoll > POLL_FAST_MS) schedulePoll(500); });
+  // coming back to the tab after a quiet spell: poll straight away rather than waiting out a long idle timer.
+  // Never while a back-off is running: the site asked us to wait (or did not answer), so coming back does not skip that.
+  document.addEventListener('visibilitychange', () => {
+    if (session.signedOut || document.hidden || pollInFlight || Date.now() < backoffUntil) return;
+    if (session.lastPoll && Date.now() - session.lastPoll > POLL_FAST_MS) schedulePoll(500);
+  });
 
   // Signed out of either site: no timer retries at all. Coming back to this tab (focus or visible) is the retry,
   // at most one per SIGNIN_RETRY_GAP_MS however often the tab flaps, and a failed retry just parks again.
@@ -1877,23 +1900,30 @@
     if (document.hidden || (!session.signedOut && !session.sotrepSignedOut && !fixing())) return;
     if (Date.now() - lastSigninRetry < SIGNIN_RETRY_GAP_MS) return;
     lastSigninRetry = Date.now();
-    if (session.signedOut) { clearTimeout(pollTimer); poll(); }
+    if (session.signedOut) pollUnlessWaiting();
     if (session.sotrepSignedOut) probeSotrep();
     if (fixing()) { session.pauseUntil = 0; session.pauseFix = false; setStatus(statusLine()); }   // pump's wait loop then makes one lookup; a repeat refusal pauses again
   }
   window.addEventListener('focus', retryAfterSignIn);
   document.addEventListener('visibilitychange', retryAfterSignIn);
 
-  // Watchdog: if no poll has started for well over the longest planned gap, the loop has stalled; restart it.
-  let pollInFlight = false, lastPollStart = 0;
+  // Watchdog: if the planned next poll is over a minute late and none is running, the loop has stalled; restart it.
+  // Measured against the plan, so it never cuts a back-off short.
+  let pollInFlight = false;
   setInterval(() => {
-    if (!session.signedOut && !pollInFlight && lastPollStart && Date.now() - lastPollStart > POLL_IDLE_MS + 60000) schedulePoll(0);
+    if (!session.signedOut && !pollInFlight && nextPollAt && Date.now() - nextPollAt > 60000) schedulePoll(0);
   }, 60000);
+
+  // Read now, unless a back-off is running: the timer already set for its end does the read then.
+  function pollUnlessWaiting() {
+    if (Date.now() < backoffUntil) return;
+    clearTimeout(pollTimer);
+    poll();
+  }
 
   async function poll() {
     if (pollInFlight) return;
     pollInFlight = true;
-    lastPollStart = Date.now();
     // An open board tries at least every 5 minutes, even while reads fail, so only a closed tab or a sleeping PC leaves
     // a gap over CATCHUP_GAP_MS between attempts. Failed reads must not start a catch-up.
     const prevAttempt = Date.parse(state.lastPollAt) || 0;
@@ -1983,7 +2013,9 @@
     }
     pollInFlight = false;
     // signed out: no fast polling. Returning to the tab retries (retryAfterSignIn); this slow timer covers a tab that never loses focus
-    schedulePoll(delay || (session.signedOut ? SIGNIN_FALLBACK_MS : nextPollDelay()));
+    const wait = jitter(delay || (session.signedOut ? SIGNIN_FALLBACK_MS : nextPollDelay()));
+    backoffUntil = delay ? Date.now() + wait : 0;
+    schedulePoll(wait);
   }
 
   // ---------- data: SOTREP ----------
@@ -2133,7 +2165,7 @@
   function resetAll() {
     state.seen = {}; state.cache = {}; state.baselined = false; state.baselineAt = null; state.inList = null; state.missing = {}; state.meets = {}; state.lives = {}; state.play = null; state.awayStamps = []; state.clearedAt = null; state.lastPollAt = null; save();
     session.order = []; session.queue = [];
-    poll();
+    pollUnlessWaiting();
   }
 
   // ---------- go ----------
