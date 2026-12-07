@@ -493,11 +493,11 @@
     .root.compact .row:not(.hrow) .meta{grid-column:2/-1;grid-row:2;margin-top:0;gap:4px}
     .root.compact .row:not(.hrow) .side{grid-column:3;grid-row:1;flex-direction:row;align-items:center;gap:8px}
     .root.compact .row:not(.hrow) .prof{display:none}
-    .root.compact .row:not(.hrow) :is(.pres.sot,.pres.on) .ptxt{display:none}
+    .root.compact .row:not(.hrow) :is(.pres.sot,.pres.on) .ptxt{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
     .root.compact .row:not(.hrow) .social{display:contents}
     .root.compact .react-btn{margin-top:0}
     .root.compact .name{font-size:13.5px}
-    .root.compact .rep{min-height:20px;font-size:11.5px}
+    .root.compact .row:not(.hrow) .rep{min-height:20px;font-size:11.5px}
     .root.compact .row:not(.hrow) :is(.tag,.soc,button.soc.more){height:20px;line-height:20px;font-size:11.5px}
     .root.compact .row.hrow{min-height:40px;padding:4px 18px;grid-template-columns:minmax(200px,1.3fr) minmax(170px,1fr) 80px minmax(200px,1.7fr) 110px}
     .root.compact .hrow .pic{width:24px;height:24px;font-size:11px}
@@ -1696,7 +1696,7 @@
           (tags.length || socials.length || metBadge) ? h('div', { class: 'meta' }, metBadge, tags, socials.length ? h('span', { class: 'social' }, socials) : null) : null,
         ),
         h('div', { class: 'side', title: presence[2] },
-          presence[1] ? h('span', { class: 'pres ' + presence[0] }, presence[0] ? h('span', { class: 'dot' }) : null, h('span', { class: 'ptxt' }, presence[1])) : null,
+          presence[1] ? h('span', { class: 'pres ' + presence[0], title: presence[2] || presence[1] }, presence[0] ? h('span', { class: 'dot' }) : null, h('span', { class: 'ptxt' }, presence[1])) : null,
           first ? h('span', {}, 'met ' + first.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })) : null,
           rep && rep.profile_id ? h('a', { class: 'prof', href: link, target: '_blank', rel: 'noopener' }, 'SoT Rep profile') : null,
           canReact ? h('button', { class: 'mini react-btn', 'aria-expanded': String(reactState(xuid).open), onclick: () => openReactions(xuid) }, reactState(xuid).open ? 'Hide reactions' : 'React') : null,
