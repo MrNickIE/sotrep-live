@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOTREP Live - players I meet
 // @namespace    https://www.sotrep.com/
-// @version      2.1.3
+// @version      2.1.4
 // @description  Watches the Sea of Thieves "Recently Met" list and shows each newly met player with their SOTREP reputation, live, while you play.
 // @homepageURL  https://github.com/MrNickIE/sotrep-live
 // @updateURL    https://raw.githubusercontent.com/MrNickIE/sotrep-live/main/sotrep-live.meta.js
@@ -1009,6 +1009,9 @@
   // ---------- what's new ----------
   // One short list per release, shown once after an update. A fresh install sees nothing: it has nothing to compare to.
   const WHATS_NEW = {
+    '2.1.4': [
+      'The Compact layout (Settings) is now properly compact: each player card fits on two lines and the session summary is one slim band, so far more of the board fits on screen.',
+    ],
     '2.1.3': [
       'Copes better when seaofthieves.com is slow: it waits up to a minute for an answer instead of 20 seconds, so a slow night no longer leaves the board stuck on "did not answer".',
       'Gentler on seaofthieves.com: switching back to the tab no longer skips a wait the site asked for, and reads are spread out a little instead of landing on an exact beat.',
