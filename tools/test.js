@@ -303,6 +303,55 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     await ctx.close();
   }
 
+  // ----- hours wait for lookups, survive a pause, never stall the queue -----
+  {
+    const st = demo.store();
+    for (const gt of ['Player Five', 'Player Six']) delete st.cache[gt];
+    // search answers by name; xbl-info for 505 is rate limited once, xbl-info for 606 never answers
+    const init = `{ const real = window.GM_xmlhttpRequest; window.__order = []; let limited = false;
+      window.GM_xmlhttpRequest = (o) => {
+        if (o.url.includes('/api/search')) { const q = JSON.parse(o.data).query; window.__order.push('search ' + q); window.__calls.push(o.url);
+          return setTimeout(() => o.onload({ status: 200, responseText: JSON.stringify({ gamertag: q, xuid: q === 'Player Five' ? 505 : 606, profile_id: 1 }), responseHeaders: '' }), 20); }
+        if (o.url.includes('/player/505/')) { window.__order.push('hours 505'); window.__calls.push(o.url);
+          if (!limited) { limited = true; return setTimeout(() => o.onload({ status: 429, responseText: '{}', responseHeaders: 'retry-after: 30' }), 20); }
+          return setTimeout(() => o.onload({ status: 200, responseText: '{"sot_hours": 88}', responseHeaders: '' }), 20); }
+        if (o.url.includes('/player/606/')) { window.__order.push('hours 606'); window.__calls.push(o.url); return; }
+        return real(o);
+      }; }`;
+    const { ctx, page, q, errors } = await fresh(browser, st, 'dark', { initScript: init });
+    await page.waitForTimeout(8000);
+    const order = await page.evaluate(() => __order);
+    eq('lookups first, then hours', order.slice(0, 3).map(x => x.split(' ')[0]), ['search', 'search', 'hours']);
+    await page.waitForTimeout(32000);
+    const five = await page.evaluate(() => __store.cache['Player Five'].rep);
+    check('a rate limited hours request is asked again after the pause', five.sot_hours === 88 && five.hours_checked === true, JSON.stringify(five) + ' ' + (await page.evaluate(() => __order)).join(', '));
+    await page.waitForTimeout(32000);
+    const six = await page.evaluate(() => __store.cache['Player Six'].rep);
+    check('an unanswered hours request is given up after 30 s', six.hours_checked === true && !('sot_hours' in six), JSON.stringify(six));
+    await page.evaluate(() => { window.__searchBody = JSON.stringify({ gamertag: 'Typed Later', xuid: 777, profile_id: 1 }); });
+    await page.evaluate(() => { window.__order.length = 0; });
+    await q('.controls input').fill('Typed Later');
+    await q('.controls button:has-text("Check")').click();
+    await page.waitForTimeout(1500);
+    eq('and the queue still moves after it', await q('.row:has-text("Typed Later") .rep').count(), 1);
+    eq('no page errors in the hours queue', errors, []);
+    await ctx.close();
+  }
+
+  // ----- no hours for History players, even on Rare's list -----
+  {
+    const st = demo.store();
+    st.cache['Player Seven'].rep = { error: 'could not reach sotrep.com' };
+    const init = `window.__searchBody = JSON.stringify({ gamertag: 'Player Seven', xuid: 707, profile_id: 1 });`;
+    const { ctx, page, q } = await fresh(browser, st, 'dark', { initScript: init });
+    await q('button.tab:has-text("History")').click();
+    await q('.row:has-text("Player Seven") button:has-text("Retry")').click();
+    await page.waitForTimeout(5000);
+    eq('History retry is looked up', await page.evaluate(() => __calls.filter(u => u.includes('/api/search')).length), 1);
+    eq('but gets no hours request', await page.evaluate(() => __calls.filter(u => u.includes('/player/707/')).length), 0);
+    await ctx.close();
+  }
+
   // ----- a player with dozens of socials -----
   {
     const st = demo.store();

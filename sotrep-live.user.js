@@ -113,6 +113,7 @@
     order: [],          // gamertags on the board, newest first
     current: new Map(), // gamertag -> {IsOnline, IsPlayingSot, DisplayPicUrl}
     queue: [],
+    hoursQueue: [],         // players waiting for hours played; only asked for once no lookups are waiting
     busy: false,
     lastPoll: null,
     count: 0,
@@ -1913,7 +1914,7 @@
   // One request to find out whether you have signed back in to sotrep.com. With lookups waiting, the first of them is
   // the probe; with none waiting, one search for your own gamertag does it (the reply clears the flag or sets a pause).
   async function probeSotrep() {
-    if (session.queue.length) { session.sotrepTry = true; pump(); return; }
+    if (session.queue.length || session.hoursQueue.length) { session.sotrepTry = true; pump(); return; }
     const gt = (state.me && state.me.gt) || myGamertag();
     if (!gt) return;
     const rep = await sotrepSearchAs(gt, 'xbox');
@@ -2079,8 +2080,10 @@
   }
   // Hours played is not in the search reply. It comes from xbl-info, the same request sotrep's own profile page makes
   // for it: one per player the game puts on Recent, in the lookup queue, so still one sotrep request every 3 s.
+  // Same 30 s watchdog as a lookup, so an unanswered Tampermonkey prompt can never stall the queue.
   function sotrepHours(xuid) {
-    return new Promise((resolve) => {
+    const watchdog = new Promise((resolve) => setTimeout(() => resolve({}), 30000));
+    return Promise.race([watchdog, new Promise((resolve) => {
       GM_xmlhttpRequest({
         method: 'GET', url: SOTREP + `/api/player/${encodeURIComponent(xuid)}/xbl-info`, headers: { Accept: 'application/json' }, timeout: 15000,
         onload: (res) => {
@@ -2091,7 +2094,33 @@
         },
         onerror: () => resolve({}), ontimeout: () => resolve({}),
       });
-    });
+    })]);
+  }
+  // Only cards the game put on the Recent board, never typed names, once per cached lookup
+  const wantsHours = (gt, rep) => !!rep && !rep.error && !!rep.xuid && !rep.hours_checked && !rep.account_hidden
+    && session.order.includes(gt) && session.current.has(gt) && !session.manual.has(gt);
+  // One hours request. Reputation lookups always go first, so hours never hold up a red player's alert.
+  // A pause or sign-out puts the player back to be asked once it is over; any other answer marks them done.
+  async function hoursStep() {
+    const gt = session.hoursQueue.shift();
+    const e = state.cache[gt];
+    if (!e || !wantsHours(gt, e.rep)) return false;
+    session.sotrepTry = false;
+    const hr = await sotrepHours(e.rep.xuid);
+    if (hr.pause || hr.signin) {
+      if (hr.pause) { session.pauseUntil = Date.now() + hr.pause * 1000; session.pauseReason = hr.error; session.pauseFix = !!hr.fix; }
+      session.hoursQueue.unshift(gt);
+      setStatus(statusLine(), true);
+      return true;
+    }
+    const cur = state.cache[gt];
+    if (cur && cur.rep === e.rep) {
+      cur.rep.hours_checked = true;
+      if (Number.isFinite(hr.hours)) cur.rep.sot_hours = hr.hours;
+      save(['cache']);
+      render();
+    }
+    return true;
   }
   function sotrepSearchAs(query, type) {
     // Watchdog: Tampermonkey's own timeout only starts once the request is allowed. If its cross-site permission
@@ -2141,12 +2170,16 @@
     if (session.busy) return;
     if (session.sotrepSignedOut && !session.sotrepTry) return;   // signed out: wait for retryAfterSignIn
     session.busy = true;
-    while (session.queue.length) {
+    while (session.queue.length || session.hoursQueue.length) {
       if (session.sotrepSignedOut && !session.sotrepTry) break;
       // sotrep said stop (captcha, rate limit, not signed in): hold the whole queue until the pause is over
       if (session.pauseUntil && Date.now() < session.pauseUntil) {
         setStatus(`Lookups paused until ${new Date(session.pauseUntil).toLocaleTimeString('en-GB')} · ${session.pauseReason || 'sotrep.com asked us to wait'}`, true);
         await new Promise(r => setTimeout(r, Math.min(session.pauseUntil - Date.now(), 15000)));
+        continue;
+      }
+      if (!session.queue.length) {
+        if (await hoursStep()) await new Promise(r => setTimeout(r, LOOKUP_GAP_MS));
         continue;
       }
       let gt = session.queue.shift();
@@ -2197,22 +2230,8 @@
       // alert only on the first result for a player, not on enrichment re-checks
       if (!rep.error && session.order.includes(gt) && !session.manual.has(gt) && !(prev && prev.rep && !prev.rep.error)) fireAlerts(gt, rep);
       if (!rep.error && session.order.includes(gt)) queueLiveCheck(gt, twitchLogin(rep));
+      if (wantsHours(gt, rep) && !session.hoursQueue.includes(gt)) session.hoursQueue.push(gt);
       await new Promise(r => setTimeout(r, LOOKUP_GAP_MS));
-      // hours played, for players the game put on Recent only (not typed names), once, never retried
-      if (!rep.error && rep.xuid && !rep.hours_checked && !rep.account_hidden && session.current.has(gt) && !session.manual.has(gt)
-        && !session.sotrepSignedOut && !(session.pauseUntil && Date.now() < session.pauseUntil)) {
-        const hr = await sotrepHours(rep.xuid);
-        if (hr.pause) { session.pauseUntil = Date.now() + hr.pause * 1000; session.pauseReason = hr.error; session.pauseFix = !!hr.fix; }
-        const e = state.cache[gt];
-        if (e && e.rep === rep) {
-          rep.hours_checked = true;
-          if (Number.isFinite(hr.hours)) rep.sot_hours = hr.hours;
-          save(['cache']);
-        }
-        render();
-        if (hr.signin) setStatus(statusLine(), true);
-        await new Promise(r => setTimeout(r, LOOKUP_GAP_MS));
-      }
     }
     session.busy = false;
     if (session.lastPoll) setStatus(statusLine());
@@ -2231,10 +2250,10 @@
     enqueue(gt);
     render();
   }
-  function clearSession() { session.order = []; session.queue = []; state.clearedAt = new Date().toISOString(); save(['clearedAt']); render(); setStatus(statusLine()); }
+  function clearSession() { session.order = []; session.queue = []; session.hoursQueue = []; state.clearedAt = new Date().toISOString(); save(['clearedAt']); render(); setStatus(statusLine()); }
   function resetAll() {
     state.seen = {}; state.cache = {}; state.baselined = false; state.baselineAt = null; state.inList = null; state.missing = {}; state.meets = {}; state.lives = {}; state.play = null; state.awayStamps = []; state.clearedAt = null; state.lastPollAt = null; save();
-    session.order = []; session.queue = [];
+    session.order = []; session.queue = []; session.hoursQueue = [];
     pollUnlessWaiting();
   }
 
