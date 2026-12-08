@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOTREP Live - players I meet
 // @namespace    https://www.sotrep.com/
-// @version      2.2.0
+// @version      2.2.1
 // @description  Watches the Sea of Thieves "Recently Met" list and shows each newly met player with their SOTREP reputation, live, while you play.
 // @homepageURL  https://github.com/MrNickIE/sotrep-live
 // @updateURL    https://raw.githubusercontent.com/MrNickIE/sotrep-live/main/sotrep-live.meta.js
@@ -113,7 +113,8 @@
     order: [],          // gamertags on the board, newest first
     current: new Map(), // gamertag -> {IsOnline, IsPlayingSot, DisplayPicUrl}
     queue: [],
-    hoursQueue: [],         // players waiting for hours played; only asked for once no lookups are waiting
+    hoursQueue: [],
+    keptHours: {},          // a name checked again by hand keeps the hours fetched earlier, until its new lookup lands         // players waiting for hours played; only asked for once no lookups are waiting
     busy: false,
     lastPoll: null,
     count: 0,
@@ -1011,6 +1012,9 @@
   // ---------- what's new ----------
   // One short list per release, shown once after an update. A fresh install sees nothing: it has nothing to compare to.
   const WHATS_NEW = {
+    '2.2.1': [
+      'Hours played now also show for players you met before updating, and for names you type into Check a gamertag.',
+    ],
     '2.2.0': [
       'Cards now show hours played in Sea of Thieves, next to the other details from sotrep.com. It is one extra request per new player on your Recent board, in the same slow queue as lookups, and kept for 24 hours.',
     ],
@@ -2026,6 +2030,7 @@
         const c = state.cache[gt];
         if (c && c.rep && c.rep.error) continue;
         if (!cacheFresh(gt) && !session.queue.includes(gt)) enqueue(gt);
+        else if (cacheFresh(gt)) queueHours(gt);
       }
       // keep live status current for streamers on the Recent board
       for (const gt of session.order) { const c = state.cache[gt]; if (c && c.rep && !c.rep.error) queueLiveCheck(gt, twitchLogin(c.rep)); }
@@ -2096,9 +2101,17 @@
       });
     })]);
   }
-  // Only cards the game put on the Recent board, never typed names, once per cached lookup
+  // Cards on the Recent board, from the game or typed by you, once per cached lookup. Never History, never names
+  // that arrived while the board was closed.
   const wantsHours = (gt, rep) => !!rep && !rep.error && !!rep.xuid && !rep.hours_checked && !rep.account_hidden
-    && session.order.includes(gt) && session.current.has(gt) && !session.manual.has(gt);
+    && session.order.includes(gt) && !isAway(state.seen[gt]) && (session.current.has(gt) || session.manual.has(gt));
+  // A lookup still in the cache from before hours existed (or from an earlier page) gets its hours on its own
+  function queueHours(gt) {
+    const c = state.cache[gt];
+    if (!c || !wantsHours(gt, c.rep) || session.hoursQueue.includes(gt)) return;
+    session.hoursQueue.push(gt);
+    setTimeout(pump, 0);   // after the caller has queued every lookup from this read, so lookups still go first
+  }
   // One hours request. Reputation lookups always go first, so hours never hold up a red player's alert.
   // A pause or sign-out puts the player back to be asked once it is over; any other answer marks them done.
   async function hoursStep() {
@@ -2161,7 +2174,7 @@
   }
 
   function enqueue(gt, force) {
-    if (!force && cacheFresh(gt)) return;
+    if (!force && cacheFresh(gt)) { queueHours(gt); return; }
     if (!session.queue.includes(gt)) session.queue.push(gt);
     pump();
   }
@@ -2212,9 +2225,11 @@
       const prev = state.cache[gt];
       const rechecks = prev && prev.rep && prev.rep.enriching ? (prev.rechecks | 0) + 1 : 0;
       // a re-check inside the cache window keeps the hours already fetched, so they are asked for once
-      if (!rep.error && prev && prev.rep && prev.rep.hours_checked && Date.now() - prev.at < CACHE_HOURS * 3600e3 && String(prev.rep.xuid) === String(rep.xuid)) {
+      const had = prev || session.keptHours[gt];
+      delete session.keptHours[gt];
+      if (!rep.error && had && had.rep && had.rep.hours_checked && Date.now() - had.at < CACHE_HOURS * 3600e3 && String(had.rep.xuid) === String(rep.xuid)) {
         rep.hours_checked = true;
-        if ('sot_hours' in prev.rep) rep.sot_hours = prev.rep.sot_hours;
+        if ('sot_hours' in had.rep) rep.sot_hours = had.rep.sot_hours;
       }
       state.cache[gt] = { at: Date.now(), rep, rechecks, picRetried: !!(prev && prev.picRetried) };
       save(['seen', 'cache']);
@@ -2245,6 +2260,8 @@
     session.manual.add(gt);
     if (!session.order.includes(gt)) session.order.unshift(gt);
     if (!state.seen[gt]) { state.seen[gt] = new Date().toISOString(); state.meets[gt] = []; }   // looked up by hand, not a meeting
+    const old = state.cache[gt];
+    if (old && old.rep && old.rep.hours_checked) session.keptHours[gt] = old;
     delete state.cache[gt];   // you asked by hand, so always fetch fresh
     save(['seen', 'meets', 'cache']);
     enqueue(gt);

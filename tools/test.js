@@ -279,7 +279,13 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     eq('typed name is looked up and shown', await q('.row:has-text("Typed Name") .rep').count(), 1);
     eq('but has no React button', await q('.row:has-text("Typed Name") .react-btn').count(), 0);
     await page.waitForTimeout(3500);
-    eq('and no hours request', await page.evaluate(() => __calls.filter(u => u.includes('/player/555/')).length), 0);
+    eq('typed name gets one hours request', await page.evaluate(() => __calls.filter(u => u.includes('/player/555/')).length), 1);
+    eq('and shows its hours', (await q('.row:has-text("Typed Name") .tag.hours').textContent()).trim(), '1,234 h played');
+    await q('.controls input').fill('Typed Name');
+    await q('.controls button:has-text("Check")').click();
+    await page.waitForTimeout(5000);
+    eq('checking it again reuses the hours', await page.evaluate(() => __calls.filter(u => u.includes('/player/555/')).length), 1);
+    eq('and still shows them', (await q('.row:has-text("Typed Name") .tag.hours').textContent()).trim(), '1,234 h played');
     await ctx.close();
   }
 
@@ -335,6 +341,31 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     await page.waitForTimeout(1500);
     eq('and the queue still moves after it', await q('.row:has-text("Typed Later") .rep').count(), 1);
     eq('no page errors in the hours queue', errors, []);
+    await ctx.close();
+  }
+
+  // ----- a cached Recent player from before hours existed gets them, without a new lookup -----
+  {
+    const st = demo.store();
+    st.cache['Player Four'].rep.xuid = 404;
+    const { ctx, page, q } = await fresh(browser, st);
+    await page.waitForTimeout(4000);
+    eq('no new lookup for them', await page.evaluate(() => __calls.filter(u => u.includes('/api/search')).length), 0);
+    eq('one hours request for them', await page.evaluate(() => __calls.filter(u => u.includes('/player/404/')).length), 1);
+    eq('hours on their card', (await q('.row:has-text("Player Four") .tag.hours').textContent()).trim(), '1,234 h played');
+    await ctx.close();
+  }
+
+  // ----- a cached player met again never puts their hours ahead of a new player's lookup -----
+  {
+    const st = demo.store();
+    st.cache['Player Four'].rep.xuid = 404;
+    delete st.cache['Player Five'];
+    const init = `window.__searchBody = JSON.stringify({ gamertag: 'Player Five', xuid: 505, profile_id: 1 });
+      { const real = window.GM_xmlhttpRequest; window.__order = []; window.GM_xmlhttpRequest = (o) => { if (o.url.includes('/api/search')) window.__order.push('search'); else if (o.url.includes('/player/404/') || o.url.includes('/player/505/')) window.__order.push('hours'); return real(o); }; }`;
+    const { ctx, page } = await fresh(browser, st, 'dark', { initScript: init });
+    await page.waitForTimeout(9000);
+    eq('the new lookup goes before any hours', (await page.evaluate(() => __order))[0], 'search');
     await ctx.close();
   }
 
