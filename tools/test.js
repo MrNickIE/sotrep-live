@@ -29,6 +29,7 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     const { ctx, page, q, errors } = await fresh(browser);
     await page.waitForTimeout(3000);
     eq('six players on Recent', await q('.list .row').count(), 6);
+    eq('hours played on the cards', await q('.list .row .tag.hours').allTextContents(), ['37 h played', '2,418 h played', '512 h played']);
     eq('red rows', await q('.row.severe').count(), 1);
     eq('orange rows', await q('.row.moderate').count(), 1);
     eq('yellow rows', await q('.row.light').count(), 1);
@@ -125,6 +126,7 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     const odd = calls.filter(u => !/sotrep\.com\/api\/(player\/[^/]+\/xbl-info|search)|twitch\.tv\/|raw\.githubusercontent\.com/.test(u));
     eq('only expected outbound hosts', odd, []);
     check('no lookups for players already cached', !calls.some(u => u.includes('/api/search')), 'searched ' + calls.filter(u => u.includes('/api/search')).length);
+    eq('no hours requests for players already cached', calls.filter(u => u.includes('xbl-info') && !u.includes('/player/1/')), []);
     eq('no page errors', errors, []);
     await ctx.close();
   }
@@ -276,6 +278,28 @@ async function fresh(browser, initial, scheme = 'dark', opts = {}) {
     await page.waitForTimeout(1500);
     eq('typed name is looked up and shown', await q('.row:has-text("Typed Name") .rep').count(), 1);
     eq('but has no React button', await q('.row:has-text("Typed Name") .react-btn').count(), 0);
+    await page.waitForTimeout(3500);
+    eq('and no hours request', await page.evaluate(() => __calls.filter(u => u.includes('/player/555/')).length), 0);
+    await ctx.close();
+  }
+
+  // ----- hours played for a new player on Recent -----
+  {
+    const st = demo.store();
+    delete st.cache['Player Six'];
+    const init = `window.__searchBody = JSON.stringify({ gamertag: 'Player Six', xuid: 606, profile_id: 1 });
+      { const real = window.GM_xmlhttpRequest; window.__at = {}; window.GM_xmlhttpRequest = (o) => { window.__at[o.url] = window.__at[o.url] || Date.now(); return real(o); }; }`;
+    const { ctx, page, q, errors } = await fresh(browser, st, 'dark', { initScript: init });
+    await page.waitForTimeout(6000);
+    const six = q('.row:has-text("Player Six")');
+    eq('new player looked up', await page.evaluate(() => __calls.filter(u => u.includes('/api/search')).length), 1);
+    eq('then one hours request for them', await page.evaluate(() => __calls.filter(u => u.includes('/player/606/xbl-info')).length), 1);
+    const gap = await page.evaluate(() => { const k = Object.keys(__at); return __at[k.find(u => u.includes('/player/606/'))] - __at[k.find(u => u.includes('/api/search'))]; });
+    check('hours request waits the lookup gap', gap >= 2900, 'gap ' + gap);
+    eq('hours shown on their card', (await six.locator('.tag.hours').textContent()).trim(), '1,234 h played');
+    const saved = await page.evaluate(() => __store.cache['Player Six'].rep);
+    eq('hours kept with the cached lookup', [saved.sot_hours, saved.hours_checked], [1234, true]);
+    eq('no page errors with hours', errors, []);
     await ctx.close();
   }
 

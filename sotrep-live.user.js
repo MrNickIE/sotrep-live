@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SOTREP Live - players I meet
 // @namespace    https://www.sotrep.com/
-// @version      2.1.4
+// @version      2.2.0
 // @description  Watches the Sea of Thieves "Recently Met" list and shows each newly met player with their SOTREP reputation, live, while you play.
 // @homepageURL  https://github.com/MrNickIE/sotrep-live
 // @updateURL    https://raw.githubusercontent.com/MrNickIE/sotrep-live/main/sotrep-live.meta.js
@@ -954,6 +954,7 @@
     const r = JSON.parse(JSON.stringify(rep));
     if ('gamerpic_url' in r && !/^https:\/\//i.test(String(r.gamerpic_url || ''))) delete r.gamerpic_url;
     if ('profile_id' in r && !/^[\w-]{1,64}$/.test(String(r.profile_id))) delete r.profile_id;
+    if ('sot_hours' in r && !(Number.isFinite(r.sot_hours) && r.sot_hours >= 0)) delete r.sot_hours;
     return r;
   }
   // Merges a backup into what is here: new players are added and, on a clash, the newer entry wins.
@@ -1009,6 +1010,9 @@
   // ---------- what's new ----------
   // One short list per release, shown once after an update. A fresh install sees nothing: it has nothing to compare to.
   const WHATS_NEW = {
+    '2.2.0': [
+      'Cards now show hours played in Sea of Thieves, next to the other details from sotrep.com. It is one extra request per new player on your Recent board, in the same slow queue as lookups, and kept for 24 hours.',
+    ],
     '2.1.4': [
       'The Compact layout (Settings) is now properly compact: each player card fits on two lines and the session summary is one slim band, so far more of the board fits on screen.',
     ],
@@ -1601,6 +1605,7 @@
         if (rep.pc_check_status) tags.push(h('span', { class: 'tag ' + (/fail/i.test(rep.pc_check_status) ? 'red' : /pass/i.test(rep.pc_check_status) ? 'green' : '') }, `PC check ${rep.pc_check_status}`));
         if ((rep.alts || []).length) tags.push(h('span', { class: 'tag' }, `${rep.alts.length} alt${rep.alts.length > 1 ? 's' : ''}`));
         if ((rep.account_count | 0) > 1) tags.push(h('span', { class: 'tag' }, `${rep.account_count} accounts`));
+        if (Number.isFinite(rep.sot_hours)) tags.push(h('span', { class: 'tag hours', title: 'Hours played in Sea of Thieves, from Xbox Live via sotrep.com' }, `${Math.round(rep.sot_hours).toLocaleString('en-GB')} h played`));
         if (rep.enriching && (entry.rechecks | 0) < MAX_RECHECKS) tags.push(h('span', { class: 'tag' }, 'updating…'));
         const login = twitchLogin(rep);
         const lv = liveEntry(login);
@@ -2054,6 +2059,40 @@
     if (!twitch.error) { twitch.resolved_via = 'twitch'; return twitch; }
     return xbox;
   }
+  // What a sotrep.com answer means for the queue: sign in (401), or pause for a captcha, sign-up or rate limit
+  // (403, 429). Any other answer but a server error means we are signed in. Null when there is nothing to stop for.
+  function sotrepStop(res) {
+    // sotrep may say how long to wait; otherwise default to a minute
+    const ra = ((res.responseHeaders || '').match(/retry-after:\s*(\d+)/i) || [])[1];
+    const wait = ra ? Math.min(Math.max(parseInt(ra, 10), 30), 900) : 60;
+    const waitTxt = wait >= 120 ? `${Math.round(wait / 60)} minutes` : `${wait} seconds`;
+    if (res.status === 401) { if (!session.sotrepSignedOut) { session.sotrepSignedOut = true; refreshStatus(); } return { error: 'sign in to sotrep.com', signin: true }; }
+    if (session.sotrepSignedOut && res.status < 500) { session.sotrepSignedOut = false; refreshStatus(); }
+    if (res.status === 403) {
+      let d = {}; try { d = JSON.parse(res.responseText) || {}; } catch (e) {}
+      if (d.require_captcha) return { error: 'sotrep.com wants a captcha: open sotrep.com, search any name there, then retry', pause: 300, fix: true };
+      if (d.error === 'username_requirements_not_met') return { error: 'sotrep.com needs your account set up: open sotrep.com and finish sign-up', pause: 300, fix: true };
+      return { error: `sotrep.com rate limit, paused ${waitTxt}`, pause: wait };
+    }
+    if (res.status === 429) return { error: `sotrep.com rate limit, paused ${waitTxt}`, pause: wait };
+    return null;
+  }
+  // Hours played is not in the search reply. It comes from xbl-info, the same request sotrep's own profile page makes
+  // for it: one per player the game puts on Recent, in the lookup queue, so still one sotrep request every 3 s.
+  function sotrepHours(xuid) {
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url: SOTREP + `/api/player/${encodeURIComponent(xuid)}/xbl-info`, headers: { Accept: 'application/json' }, timeout: 15000,
+        onload: (res) => {
+          const stop = sotrepStop(res);
+          if (stop) return resolve(stop);
+          if (res.status !== 200) return resolve({});
+          try { const j = JSON.parse(res.responseText) || {}; resolve(Number.isFinite(j.sot_hours) && j.sot_hours >= 0 ? { hours: j.sot_hours } : {}); } catch (e) { resolve({}); }
+        },
+        onerror: () => resolve({}), ontimeout: () => resolve({}),
+      });
+    });
+  }
   function sotrepSearchAs(query, type) {
     // Watchdog: Tampermonkey's own timeout only starts once the request is allowed. If its cross-site permission
     // prompt is sitting unanswered, nothing ever fires, so resolve ourselves after 30 s with a pointer to the fix.
@@ -2068,20 +2107,8 @@
         data: JSON.stringify({ query, search_type: type }),
         timeout: 20000,
         onload: (res) => {
-          // sotrep may say how long to wait; otherwise default to a minute
-          const ra = ((res.responseHeaders || '').match(/retry-after:\s*(\d+)/i) || [])[1];
-          const wait = ra ? Math.min(Math.max(parseInt(ra, 10), 30), 900) : 60;
-          const waitTxt = wait >= 120 ? `${Math.round(wait / 60)} minutes` : `${wait} seconds`;
-          if (res.status === 401) { if (!session.sotrepSignedOut) { session.sotrepSignedOut = true; refreshStatus(); } return resolve({ error: 'sign in to sotrep.com', signin: true }); }
-          // any answer but 401 or a server error means we are signed in (a 403 or 429 is a different pause)
-          if (session.sotrepSignedOut && res.status < 500) { session.sotrepSignedOut = false; refreshStatus(); }
-          if (res.status === 403) {
-            let d = {}; try { d = JSON.parse(res.responseText) || {}; } catch (e) {}
-            if (d.require_captcha) return resolve({ error: 'sotrep.com wants a captcha: open sotrep.com, search any name there, then retry', pause: 300, fix: true });
-            if (d.error === 'username_requirements_not_met') return resolve({ error: 'sotrep.com needs your account set up: open sotrep.com and finish sign-up', pause: 300, fix: true });
-            return resolve({ error: `sotrep.com rate limit, paused ${waitTxt}`, pause: wait });
-          }
-          if (res.status === 429) return resolve({ error: `sotrep.com rate limit, paused ${waitTxt}`, pause: wait });
+          const stop = sotrepStop(res);
+          if (stop) return resolve(stop);
           try {
             const j = JSON.parse(res.responseText);
             if (j.error) return resolve({ error: String(j.error) });
@@ -2151,6 +2178,11 @@
       }
       const prev = state.cache[gt];
       const rechecks = prev && prev.rep && prev.rep.enriching ? (prev.rechecks | 0) + 1 : 0;
+      // a re-check inside the cache window keeps the hours already fetched, so they are asked for once
+      if (!rep.error && prev && prev.rep && prev.rep.hours_checked && Date.now() - prev.at < CACHE_HOURS * 3600e3 && String(prev.rep.xuid) === String(rep.xuid)) {
+        rep.hours_checked = true;
+        if ('sot_hours' in prev.rep) rep.sot_hours = prev.rep.sot_hours;
+      }
       state.cache[gt] = { at: Date.now(), rep, rechecks, picRetried: !!(prev && prev.picRetried) };
       save(['seen', 'cache']);
       render();
@@ -2166,6 +2198,21 @@
       if (!rep.error && session.order.includes(gt) && !session.manual.has(gt) && !(prev && prev.rep && !prev.rep.error)) fireAlerts(gt, rep);
       if (!rep.error && session.order.includes(gt)) queueLiveCheck(gt, twitchLogin(rep));
       await new Promise(r => setTimeout(r, LOOKUP_GAP_MS));
+      // hours played, for players the game put on Recent only (not typed names), once, never retried
+      if (!rep.error && rep.xuid && !rep.hours_checked && !rep.account_hidden && session.current.has(gt) && !session.manual.has(gt)
+        && !session.sotrepSignedOut && !(session.pauseUntil && Date.now() < session.pauseUntil)) {
+        const hr = await sotrepHours(rep.xuid);
+        if (hr.pause) { session.pauseUntil = Date.now() + hr.pause * 1000; session.pauseReason = hr.error; session.pauseFix = !!hr.fix; }
+        const e = state.cache[gt];
+        if (e && e.rep === rep) {
+          rep.hours_checked = true;
+          if (Number.isFinite(hr.hours)) rep.sot_hours = hr.hours;
+          save(['cache']);
+        }
+        render();
+        if (hr.signin) setStatus(statusLine(), true);
+        await new Promise(r => setTimeout(r, LOOKUP_GAP_MS));
+      }
     }
     session.busy = false;
     if (session.lastPoll) setStatus(statusLine());
